@@ -1,0 +1,10 @@
+services:
+  music-bot:
+    build: .
+    container_name: stoat-music-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Mounts your host folder so git pulls & local edits persist across container restarts :3
+      - .:/app
