@@ -199,12 +199,14 @@ class StoatVoicePlayer:
         *,
         on_track_start: Callable[["StoatVoicePlayer", Track], Awaitable[None]] | None = None,
         on_track_end: Callable[["StoatVoicePlayer", Track], Awaitable[None]] | None = None,
+        on_track_error: Callable[["StoatVoicePlayer", Track, Exception], Awaitable[None]] | None = None,
         volume: float = 1.0,
     ) -> None:
         self.server_id = server_id
         self.channel_id = channel_id
         self._on_track_start = on_track_start
         self._on_track_end = on_track_end
+        self._on_track_error = on_track_error
 
         self.room: rtc.Room | None = None
         self.audio_source: rtc.AudioSource | None = None
@@ -223,6 +225,7 @@ class StoatVoicePlayer:
         self._sfx_lock = asyncio.Lock()
 
         self._started_at: float = 0.0
+        self._seek_offset_s: float = 0.0
         self._paused_at: float | None = None
         self._paused_accum: float = 0.0
         self._suppress_auto_advance: bool = False
@@ -233,7 +236,7 @@ class StoatVoicePlayer:
             return 0
         now = self._paused_at if self.paused and self._paused_at is not None else time.monotonic()
         elapsed = max(0.0, now - self._started_at - self._paused_accum)
-        return int(elapsed * 1000)
+        return int((self._seek_offset_s + elapsed) * 1000)
 
     async def connect(self, livekit_url: str, token: str) -> None:
         room = rtc.Room()
@@ -274,15 +277,41 @@ class StoatVoicePlayer:
                 pass
         self._suppress_auto_advance = False
 
-    async def play(self, track: Track) -> None:
-        """Immediately start playing the given track."""
+    async def play(
+        self,
+        track: Track,
+        *,
+        start_seconds: float = 0.0,
+        is_seek: bool = False,
+        preserve_pause: bool = False,
+    ) -> None:
+        """Immediately start playing the given track (optionally starting at start_seconds)."""
+        was_paused = self.paused if preserve_pause else False
         await self._stop_current_task(suppress_advance=True)
         self.current = track
-        self.paused = False
-        self._paused_at = None
+        self.paused = was_paused
+        self._seek_offset_s = max(0.0, start_seconds)
+        now = time.monotonic()
+        self._started_at = now
+        self._paused_at = now if was_paused else None
         self._paused_accum = 0.0
-        self._started_at = time.monotonic()
-        self._play_task = asyncio.create_task(self._stream_track(track))
+        self._play_task = asyncio.create_task(
+            self._stream_track(track, start_seconds=self._seek_offset_s, is_seek=is_seek)
+        )
+
+    async def seek(self, seconds: float) -> float:
+        """Seek the current track to the target position in seconds. Returns clamped target."""
+        track = self.current
+        if not track:
+            raise RuntimeError("No active track to seek.")
+
+        target = max(0.0, float(seconds))
+        if track.length_ms > 0:
+            max_sec = max(0.0, (track.length_ms / 1000.0) - 1.0)
+            target = min(target, max_sec)
+
+        await self.play(track, start_seconds=target, is_seek=True, preserve_pause=True)
+        return target
 
     async def set_paused(self, paused: bool) -> None:
         if paused == self.paused:
@@ -374,14 +403,20 @@ class StoatVoicePlayer:
                 self._sfx_proc = None
             return None
 
-    async def _stream_track(self, track: Track) -> None:
+    async def _stream_track(
+        self,
+        track: Track,
+        *,
+        start_seconds: float = 0.0,
+        is_seek: bool = False,
+    ) -> None:
         finished_naturally = False
         try:
             # Always grab a fresh playable stream URL if missing (playlists, expired URLs)
             if not track.stream_url:
                 await resolve_stream_url(track)
 
-            if self._on_track_start:
+            if self._on_track_start and not is_seek:
                 await self._on_track_start(self, track)
 
             ffmpeg_cmd = [
@@ -391,22 +426,28 @@ class StoatVoicePlayer:
                 "-reconnect", "1",
                 "-reconnect_streamed", "1",
                 "-reconnect_delay_max", "5",
+            ]
+            if start_seconds > 0:
+                ffmpeg_cmd.extend(["-ss", f"{start_seconds:.2f}"])
+            ffmpeg_cmd.extend([
                 "-i", track.stream_url,
                 "-f", "s16le",
                 "-acodec", "pcm_s16le",
                 "-ac", str(CHANNELS),
                 "-ar", str(SAMPLE_RATE),
                 "pipe:1",
-            ]
+            ])
 
             self._ffmpeg_proc = await asyncio.create_subprocess_exec(
                 *ffmpeg_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            self._started_at = time.monotonic()
+            now = time.monotonic()
+            self._seek_offset_s = max(0.0, start_seconds)
+            self._started_at = now
             self._paused_accum = 0.0
-            self._paused_at = None
+            self._paused_at = now if self.paused else None
 
             source = self.audio_source
             if not source or not self._ffmpeg_proc.stdout:
@@ -460,6 +501,11 @@ class StoatVoicePlayer:
             raise
         except Exception as exc:
             print(f"[ERR] Audio playback error for '{track.title}': {exc}")
+            if self._on_track_error:
+                try:
+                    await self._on_track_error(self, track, exc)
+                except Exception:
+                    pass
             finished_naturally = True
         finally:
             await self._terminate_proc(self._ffmpeg_proc)

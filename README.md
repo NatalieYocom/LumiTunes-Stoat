@@ -7,6 +7,7 @@ A simple Stoat music bot for playing music in voice channels via LiveKit (`yt-dl
   - `!l queue` — show the current queue
   - `!l remove <position>` — remove a track from the queue
   - `!l volume <0.0 - 1.0>` — adjust playback volume
+  - `!l seek <time>` — seek to a timestamp (`1:30`, `90`, `1:02:30`, `+15`, `-10`)
   - `!l nowplaying` (`!l np`) — show the current track and reaction controls
   - `!l pause` / `!l resume` — pause or resume playback
   - `!l loop` — toggle looping the current track
@@ -14,6 +15,7 @@ A simple Stoat music bot for playing music in voice channels via LiveKit (`yt-dl
 - Reaction controls on the player embed (`⏯️`, `⏮️`, `⏭️`, `🔁`, `⏹️`)
 - `!l pet` (`!l meow`) — purr! Plays `PURR_SOUND_PATH` over the active stream if configured
 - `!l cat` — fetch a random cat GIF
+- `!l femboy [query]` — randomly pick from local `femboys/` (or `/femboys`) or the FemboyFinder API
 - Replies with cute cat sounds when you reply to LumiTunes
 
 ### Setup

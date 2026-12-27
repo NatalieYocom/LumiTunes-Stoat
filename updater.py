@@ -2,13 +2,14 @@
 """
 LumiTunes Auto-Updater & Supervisor :3
 Watches for updates, prioritizes setting a maintenance status on Stoat first,
-restarts bot.py automatically, and optionally reports changes to a Stoat webhook!
+restarts bot.py automatically, and reports lifecycle & update events to a Stoat webhook!
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -111,24 +112,24 @@ def apply_update() -> tuple[bool, str]:
         return False, f"Update failed with error:\n```\n{exc}\n```"
 
 
-async def send_webhook_report(success: bool, summary: str) -> None:
-    """Sends an update report embed to a Stoat webhook if configured in .env :3"""
+async def send_status_webhook(
+    title: str,
+    description: str,
+    *,
+    colour: str = "#FFB6C1",
+    footer: str = "LumiTunes Auto-Updater 🌸",
+) -> None:
+    """Send a lifecycle/status embed to the configured Stoat webhook."""
     if not WEBHOOK_URL:
         return
 
-    # Keep embed description well under Stoat's limits
-    if len(summary) > 1900:
-        summary = summary[:1900] + "\n... (truncated)"
+    if len(description) > 1900:
+        description = description[:1900] + "\n... (truncated)"
 
-    footer = (
-        "_LumiTunes Auto-Updater · restarting bot now 🌸_"
-        if success
-        else "_LumiTunes Auto-Updater :c_"
-    )
     embed = {
-        "title": "✨ LumiTunes Updated!" if success else "⚠️ LumiTunes Update Failed",
-        "description": f"{summary}\n\n{footer}",
-        "colour": "#FFB6C1" if success else "#E74C3C",
+        "title": title,
+        "description": f"{description}\n\n_{footer}_",
+        "colour": colour,
     }
 
     try:
@@ -137,9 +138,19 @@ async def send_webhook_report(success: bool, summary: str) -> None:
             embeds=[embed],
             masquerade={"name": "LumiTunes Updater"},
         )
-        print("[OK] Sent update report to Stoat webhook.")
+        print(f"[OK] Sent webhook notification: {title}")
     except Exception as exc:
-        print(f"[WARN] Failed to send webhook notification: {exc}")
+        print(f"[WARN] Failed to send webhook notification ({title}): {exc}")
+
+
+async def send_webhook_report(success: bool, summary: str) -> None:
+    """Sends an update report embed to WEBHOOK if configured in .env :3"""
+    await send_status_webhook(
+        "✨ LumiTunes Updated!" if success else "⚠️ LumiTunes Update Failed",
+        summary,
+        colour="#FFB6C1" if success else "#E74C3C",
+        footer="LumiTunes Auto-Updater · restarting bot now 🌸" if success else "LumiTunes Auto-Updater :c",
+    )
 
 
 def start_bot_process() -> subprocess.Popen:
@@ -150,7 +161,7 @@ def start_bot_process() -> subprocess.Popen:
 def stop_bot_process(proc: subprocess.Popen | None) -> None:
     if not proc or proc.poll() is not None:
         return
-    print("[UPDATER] Stopping bot.py for update...")
+    print("[UPDATER] Stopping bot.py...")
     proc.terminate()
     try:
         proc.wait(timeout=10)
@@ -159,12 +170,18 @@ def stop_bot_process(proc: subprocess.Popen | None) -> None:
         proc.wait()
 
 
-async def run_maintenance_update(bot_proc: subprocess.Popen | None) -> tuple[bool, str]:
+async def run_maintenance_update(bot_proc: subprocess.Popen | None, reason: str) -> tuple[bool, str]:
     """
-    1. Immediately switches bot presence on Stoat to maintenance status FIRST :3
+    1. Notifies webhook and switches bot presence on Stoat to maintenance status FIRST :3
     2. Stops the old bot.py process cleanly
     3. Applies git/pip updates and lets bot.py take over status again!
     """
+    await send_status_webhook(
+        "🛠️ LumiTunes Updating...",
+        f"{reason}\nSetting maintenance status and stopping `bot.py`.",
+        colour="#F1C40F",
+    )
+
     maintenance_client = StoatClient(token=TOKEN or "")
     try:
         print("[UPDATER] Setting maintenance status on Stoat FIRST...")
@@ -189,18 +206,65 @@ async def main() -> None:
     if not TOKEN:
         raise RuntimeError("STOAT_TOKEN is missing from .env!")
 
+    stop_event = asyncio.Event()
+    shutdown_reason = "Supervisor shutting down."
+    loop = asyncio.get_running_loop()
+
+    def _request_shutdown(sig_name: str) -> None:
+        nonlocal shutdown_reason
+        shutdown_reason = f"Received `{sig_name}`."
+        print(f"\n[UPDATER] Received {sig_name}, shutting down...")
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _request_shutdown, sig.name)
+        except NotImplementedError:
+            # Windows fallback for signal handling
+            signal.signal(sig, lambda _s, _f, n=sig.name: loop.call_soon_threadsafe(_request_shutdown, n))
+
     last_mtime = get_local_mtime()
+    mode = "git" if USE_GIT else "local file watch"
+    git_head = get_git_head()
+    head_info = f"\nCommit: `{git_head[:7]}`" if git_head else ""
+
+    await send_status_webhook(
+        "🚀 LumiTunes Starting",
+        f"Supervisor is online and starting `bot.py`.\nMode: `{mode}` · Check interval: `{CHECK_INTERVAL}s`{head_info}",
+        colour="#2ECC71",
+    )
+
     bot_proc = start_bot_process()
+    await send_status_webhook(
+        "✅ LumiTunes Started",
+        f"`bot.py` launched (PID `{bot_proc.pid}`).",
+        colour="#2ECC71",
+    )
 
     try:
-        while True:
-            await asyncio.sleep(CHECK_INTERVAL)
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=CHECK_INTERVAL)
+                break
+            except asyncio.TimeoutError:
+                pass
 
-            # If bot.py crashed on its own, bring it right back :c
-            if bot_proc.poll() is not None:
-                print("[WARN] bot.py exited unexpectedly, restarting...")
+            # If bot.py crashed on its own, notify and bring it right back :c
+            exit_code = bot_proc.poll()
+            if exit_code is not None:
+                print(f"[WARN] bot.py exited unexpectedly (code {exit_code}), restarting...")
+                await send_status_webhook(
+                    "⚠️ LumiTunes Exited Unexpectedly",
+                    f"`bot.py` stopped with exit code `{exit_code}`. Restarting automatically...",
+                    colour="#E67E22",
+                )
                 bot_proc = start_bot_process()
                 last_mtime = get_local_mtime()
+                await send_status_webhook(
+                    "✅ LumiTunes Restarted",
+                    f"`bot.py` is back up (PID `{bot_proc.pid}`).",
+                    colour="#2ECC71",
+                )
                 continue
 
             current_mtime = get_local_mtime()
@@ -208,15 +272,32 @@ async def main() -> None:
             git_changed = check_git_has_updates() if USE_GIT else False
 
             if file_changed or git_changed:
-                print("[UPDATER] Update detected! Prioritizing maintenance status :3")
-                success, summary = await run_maintenance_update(bot_proc)
+                reason = (
+                    "New git commits detected on remote."
+                    if git_changed and not file_changed
+                    else "Local `bot.py` change detected."
+                )
+                print(f"[UPDATER] Update detected ({reason})! Prioritizing maintenance status :3")
+                success, summary = await run_maintenance_update(bot_proc, reason)
                 last_mtime = get_local_mtime()
                 bot_proc = start_bot_process()
                 await send_webhook_report(success, summary)
+                await send_status_webhook(
+                    "✅ LumiTunes Back Online",
+                    f"`bot.py` restarted after update (PID `{bot_proc.pid}`).",
+                    colour="#2ECC71" if success else "#E67E22",
+                )
 
     except (KeyboardInterrupt, asyncio.CancelledError):
+        shutdown_reason = "Supervisor interrupted and shutting down."
+    finally:
         print("\n[UPDATER] Shutting down supervisor...")
         stop_bot_process(bot_proc)
+        await send_status_webhook(
+            "🛑 LumiTunes Shutting Down",
+            f"{shutdown_reason}\nStopped `bot.py` cleanly.",
+            colour="#95A5A6",
+        )
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import aiohttp
 
 DEFAULT_API_URL = "https://api.stoat.chat"
 DEFAULT_WS_URL = "wss://events.stoat.chat"
+DEFAULT_AUTUMN_URL = "https://cdn.stoatusercontent.com"
 
 EventCallback = Callable[..., Awaitable[None]]
 
@@ -46,6 +47,8 @@ class StoatClient:
         self.ws_url = (ws_url or os.getenv("STOAT_WS_URL") or DEFAULT_WS_URL).rstrip("/")
         self.livekit_url_override = (livekit_url or os.getenv("STOAT_LIVEKIT_URL") or "").strip() or None
         self.livekit_node_override = (livekit_node or os.getenv("STOAT_LIVEKIT_NODE") or "").strip() or None
+        self.autumn_url = (os.getenv("STOAT_AUTUMN_URL") or DEFAULT_AUTUMN_URL).rstrip("/")
+        self._media_cache: dict[str, str] = {}  # image_url -> Autumn attachment ID
 
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -157,15 +160,90 @@ class StoatClient:
         raise StoatHTTPError(429, "Rate limit retries exceeded", url)
 
     async def fetch_node_info(self) -> dict[str, Any]:
-        """Fetch instance metadata (GET /) to discover LiveKit voice nodes."""
+        """Fetch instance metadata (GET /) to discover LiveKit voice nodes and Autumn CDN URL."""
         data = await self.request("GET", "/")
         if isinstance(data, dict):
-            livekit_cfg = data.get("features", {}).get("livekit", {})
+            features = data.get("features", {})
+            livekit_cfg = features.get("livekit", {})
             if isinstance(livekit_cfg, dict) and livekit_cfg.get("enabled"):
                 nodes = livekit_cfg.get("nodes") or []
                 if isinstance(nodes, list):
                     self.livekit_nodes = nodes
+            autumn_cfg = features.get("autumn", {})
+            if isinstance(autumn_cfg, dict) and autumn_cfg.get("url"):
+                if not os.getenv("STOAT_AUTUMN_URL"):
+                    self.autumn_url = str(autumn_cfg["url"]).rstrip("/")
         return data if isinstance(data, dict) else {}
+
+    async def upload_file(
+        self,
+        data: bytes,
+        filename: str,
+        *,
+        content_type: str = "application/octet-stream",
+        tag: str = "attachments",
+    ) -> str:
+        """Upload raw bytes to Stoat's Autumn CDN and return the attachment ID."""
+        session = await self._ensure_session()
+        url = f"{self.autumn_url}/{tag}"
+        form = aiohttp.FormData()
+        form.add_field("file", data, filename=filename, content_type=content_type)
+        headers = {"X-Bot-Token": self.token}
+
+        async with session.post(url, headers=headers, data=form) as resp:
+            if resp.status >= 400:
+                text = await resp.text()
+                raise StoatHTTPError(resp.status, text, url)
+            body = await resp.json()
+            if not isinstance(body, dict) or not body.get("id"):
+                raise RuntimeError(f"Unexpected Autumn upload response: {body!r}")
+            return str(body["id"])
+
+    async def upload_image_from_url(
+        self,
+        image_url: str,
+        *,
+        tag: str = "attachments",
+    ) -> str | None:
+        """Download an external image and upload it to Autumn so it renders in SendableEmbed.media."""
+        if not image_url:
+            return None
+        cached = self._media_cache.get(image_url)
+        if cached:
+            return cached
+
+        try:
+            session = await self._ensure_session()
+            async with session.get(image_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    return None
+                raw = await resp.read()
+                if not raw or len(raw) > 8 * 1024 * 1024:  # cap at 8 MB
+                    return None
+                ctype = resp.headers.get("Content-Type", "image/jpeg").split(";", 1)[0].strip()
+
+            ext = {
+                "image/png": "png",
+                "image/webp": "webp",
+                "image/gif": "gif",
+                "image/jpeg": "jpg",
+                "image/jpg": "jpg",
+            }.get(ctype, "jpg")
+
+            attachment_id = await self.upload_file(
+                raw,
+                filename=f"cover.{ext}",
+                content_type=ctype,
+                tag=tag,
+            )
+            # Keep cache bounded
+            if len(self._media_cache) > 100:
+                self._media_cache.pop(next(iter(self._media_cache)))
+            self._media_cache[image_url] = attachment_id
+            return attachment_id
+        except Exception as exc:
+            print(f"[WARN] Could not upload track artwork to Autumn: {exc}")
+            return None
 
     async def fetch_me(self) -> dict[str, Any]:
         data = await self.request("GET", "/users/@me")

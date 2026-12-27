@@ -7,10 +7,12 @@ Streams audio directly into Stoat's LiveKit voice channels using yt-dlp + FFmpeg
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import os
 import random
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 from dotenv import load_dotenv
@@ -22,9 +24,14 @@ load_dotenv()
 
 TOKEN = os.getenv("STOAT_TOKEN")
 PREFIX = "!l"
-STATUS_FILE = Path(__file__).resolve().parent / "status-lines.txt"
+ROOT_DIR = Path(__file__).resolve().parent
+STATUS_FILE = ROOT_DIR / "status-lines.txt"
 PURR_SOUND_PATH = (os.getenv("PURR_SOUND_PATH") or "").strip()
 CAT_API_KEY = (os.getenv("CAT_API_KEY") or "").strip()
+FEMBOY_API_URL = (os.getenv("FEMBOY_API_URL") or "https://femboyfinder.firestreaker2.gq").rstrip("/")
+FEMBOY_DEFAULT_QUERY = (os.getenv("FEMBOY_DEFAULT_QUERY") or "femboy").strip()
+FEMBOYS_DIR_ENV = (os.getenv("FEMBOYS_DIR") or "").strip()
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
 CONTROL_REACTIONS = ["⏯️", "⏮️", "⏭️", "🔁", "⏹️"]
 
@@ -90,6 +97,85 @@ def progress_bar(elapsed: int, total: int, size: int = 16) -> str:
     ratio = min(max(elapsed / total, 0.0), 1.0)
     filled = int(ratio * size)
     return "#" * filled + "-" * (size - filled)
+
+
+def parse_timestamp(raw: str, current_sec: int = 0) -> int | None:
+    """
+    Parse a seek timestamp like '90', '1:30', '1:02:30', '+15', '-10', or '+1:30'.
+    Returns target seconds or None if invalid.
+    """
+    text = raw.strip()
+    if not text:
+        return None
+
+    sign = 0
+    if text[0] == "+":
+        sign = 1
+        text = text[1:].strip()
+    elif text[0] == "-":
+        sign = -1
+        text = text[1:].strip()
+
+    if not text:
+        return None
+
+    parts = text.split(":")
+    if len(parts) > 3:
+        return None
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+
+    if any(n < 0 for n in nums):
+        return None
+
+    if len(nums) == 1:
+        offset = nums[0]
+    elif len(nums) == 2:
+        offset = nums[0] * 60 + nums[1]
+    else:
+        offset = nums[0] * 3600 + nums[1] * 60 + nums[2]
+
+    if sign == 1:
+        return max(0, current_sec + offset)
+    if sign == -1:
+        return max(0, current_sec - offset)
+    return offset
+
+
+async def build_now_playing_announcement(track: Track) -> tuple[str | None, dict[str, Any]]:
+    """Build a 'Now playing: ...' announcement embed with the song's cover image attached."""
+    dur = fmt_seconds(int(track.length_ms / 1000)) if track.length_ms > 0 else "LIVE"
+    embed: dict[str, Any] = {
+        "title": f"🎵 Now playing: {track.title}",
+        "description": f"**Artist:** {track.author or 'Unknown'} · **Duration:** `{dur}`",
+        "colour": "#FFB6C1",
+    }
+    if track.webpage_url:
+        embed["url"] = track.webpage_url
+
+    content: str | None = f"🎵 Now playing: **{track.title}**"
+    if track.artwork:
+        media_id = await client.upload_image_from_url(track.artwork)
+        if media_id:
+            embed["media"] = media_id
+        else:
+            embed["icon_url"] = track.artwork
+            content = f"🎵 Now playing: **{track.title}**\n{track.artwork}"
+
+    return content, embed
+
+
+async def send_now_playing_announcement(player: StoatVoicePlayer, track: Track) -> None:
+    channel_id = invoke_channels.get(player.server_id) or player.channel_id
+    if not channel_id:
+        return
+    try:
+        content, embed = await build_now_playing_announcement(track)
+        await client.send_message(channel_id, content=content, embeds=[embed])
+    except StoatHTTPError as exc:
+        print(f"[WARN] Could not send Now Playing announcement: {exc}")
 
 
 def build_embed(player: StoatVoicePlayer) -> dict[str, Any] | None:
@@ -259,7 +345,21 @@ async def on_track_start(player: StoatVoicePlayer, track: Track) -> None:
             history.append(track)
         history_index[sid] = len(history) - 1
 
+    await send_now_playing_announcement(player, track)
     await start_controller_loop(player)
+
+
+async def on_track_error(player: StoatVoicePlayer, track: Track, exc: Exception) -> None:
+    channel_id = invoke_channels.get(player.server_id) or player.channel_id
+    if not channel_id:
+        return
+    try:
+        await client.send_message(
+            channel_id,
+            f"Couldn't play **{track.title}** (·•᷄∩•᷅ )\n`{exc}`",
+        )
+    except StoatHTTPError:
+        pass
 
 
 async def on_track_end(player: StoatVoicePlayer, _track: Track) -> None:
@@ -316,6 +416,7 @@ async def ensure_player(
             channel_id=vc_id,
             on_track_start=on_track_start,
             on_track_end=on_track_end,
+            on_track_error=on_track_error,
             volume=volumes.get(server_id, 1.0),
         )
         await player.connect(livekit_url, lk_token)
@@ -410,19 +511,25 @@ async def cmd_play(channel_id: str, message_id: str, user_id: str, server_id: st
         if not player.current:
             first = player.queue.pop(0)
             await player.play(first)
-            msg = f"📋 Queued playlist **{playlist_name}** ({len(tracks)} tracks) · Now playing: **{first.title}**"
+            await reply_text(
+                channel_id,
+                message_id,
+                f"📋 Queued playlist **{playlist_name}** ({len(tracks)} tracks).",
+            )
         else:
-            msg = f"📋 Queued playlist **{playlist_name}** - {len(tracks)} tracks."
+            await reply_text(
+                channel_id,
+                message_id,
+                f"📋 Queued playlist **{playlist_name}** - {len(tracks)} tracks.",
+            )
     else:
         track = tracks[0]
         if player.current:
             player.queue.append(track)
-            msg = f"📋 Added to queue: **{track.title}**"
+            await reply_text(channel_id, message_id, f"📋 Added to queue: **{track.title}**")
         else:
+            # on_track_start posts the 'Now playing' announcement with cover image
             await player.play(track)
-            msg = f"🎵 Now playing: **{track.title}**"
-
-    await reply_text(channel_id, message_id, msg)
 
 
 async def cmd_queue(channel_id: str, message_id: str, server_id: str) -> None:
@@ -502,6 +609,36 @@ async def cmd_volume(channel_id: str, message_id: str, user_id: str, server_id: 
     await reply_text(channel_id, message_id, f"🔊 Volume set to **{level:.2f}**.")
 
 
+async def cmd_seek(channel_id: str, message_id: str, user_id: str, server_id: str, args: str) -> None:
+    player = players.get(server_id)
+    if not player or not player.current:
+        await reply_text(channel_id, message_id, "Nothing is playing right now.")
+        return
+    if not check_same_vc(user_id, channel_id, player):
+        await reply_text(channel_id, message_id, "Join my voice channel first.")
+        return
+
+    current_sec = int(player.position_ms / 1000)
+    target = parse_timestamp(args, current_sec=current_sec)
+    if target is None:
+        await reply_text(
+            channel_id,
+            message_id,
+            f"Usage: `{PREFIX} seek <time>` (e.g. `1:30`, `90`, `1:02:30`, `+15`, `-10`)",
+        )
+        return
+
+    try:
+        actual = await player.seek(target)
+    except Exception as exc:
+        await reply_text(channel_id, message_id, f"Couldn't seek that track (·•᷄∩•᷅ )\n`{exc}`")
+        return
+
+    await _update_controller(player)
+    dur_str = fmt_seconds(int(player.current.length_ms / 1000)) if player.current.length_ms > 0 else "LIVE"
+    await reply_text(channel_id, message_id, f"⏩ Seeked to **{fmt_seconds(int(actual))}** / `{dur_str}`.")
+
+
 async def cmd_nowplaying(channel_id: str, message_id: str, server_id: str) -> None:
     player = players.get(server_id)
     if not player or not player.current:
@@ -572,6 +709,125 @@ async def cmd_cat(channel_id: str, message_id: str) -> None:
         await reply_text(channel_id, message_id, f"Something went wrong fetching a kitty (·•᷄∩•᷅ )\n`{exc}`")
 
 
+def list_local_femboy_images() -> list[Path]:
+    """Return supported image files from FEMBOYS_DIR, <repo>/femboys, or /femboys."""
+    candidates: list[Path] = []
+    if FEMBOYS_DIR_ENV:
+        candidates.append(Path(FEMBOYS_DIR_ENV))
+    else:
+        candidates.extend([ROOT_DIR / "femboys", Path("/femboys")])
+
+    for folder in candidates:
+        if folder.is_dir():
+            files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS]
+            if files:
+                return files
+    return []
+
+
+async def _send_local_femboy(channel_id: str, message_id: str, local_files: list[Path]) -> bool:
+    chosen = random.choice(local_files)
+    try:
+        raw = await asyncio.to_thread(chosen.read_bytes)
+        ctype = mimetypes.guess_type(chosen.name)[0] or "image/jpeg"
+        attachment_id = await client.upload_file(raw, filename=chosen.name, content_type=ctype)
+        await client.send_message(
+            channel_id,
+            embeds=[
+                {
+                    "title": "✨ Femboy",
+                    "description": f"_LumiTunes · local `{chosen.name}` 🌸_",
+                    "colour": "#FFB6C1",
+                    "media": attachment_id,
+                }
+            ],
+            replies=[{"id": message_id, "mention": False}],
+        )
+        return True
+    except Exception as exc:
+        print(f"[WARN] Failed to send local femboy image '{chosen}': {exc}")
+        return False
+
+
+async def _send_api_femboy(channel_id: str, message_id: str, query: str) -> bool:
+    api_url = f"{FEMBOY_API_URL}/api/{quote(query, safe='')}"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(api_url) as resp:
+                if resp.status != 200:
+                    return False
+                data = await resp.json()
+
+        if not isinstance(data, dict) or data.get("error") or not data.get("url"):
+            return False
+
+        img_url = str(data["url"])
+        source_url = data.get("source")
+        description = f"_Query: `{query}` · FemboyFinder 🌸_"
+        if source_url:
+            description = f"[Source]({source_url})\n{description}"
+
+        embed: dict[str, Any] = {
+            "title": "✨ Femboy",
+            "description": description,
+            "colour": "#FFB6C1",
+            "url": source_url or img_url,
+        }
+        content: str | None = None
+        media_id = await client.upload_image_from_url(img_url)
+        if media_id:
+            embed["media"] = media_id
+        else:
+            embed["icon_url"] = img_url
+            content = img_url
+
+        await client.send_message(
+            channel_id,
+            content=content,
+            embeds=[embed],
+            replies=[{"id": message_id, "mention": False}],
+        )
+        return True
+    except Exception as exc:
+        print(f"[WARN] FemboyFinder API request failed ({api_url}): {exc}")
+        return False
+
+
+async def cmd_femboy(channel_id: str, message_id: str, args: str) -> None:
+    query = args.strip()
+    local_files = list_local_femboy_images()
+
+    # Specific tag queries always hit the API first
+    if query:
+        if await _send_api_femboy(channel_id, message_id, query):
+            return
+        await reply_text(channel_id, message_id, f"Couldn't find anything for `{query}` via FemboyFinder (·•᷄∩•᷅ )")
+        return
+
+    # No query: randomly choose between local /femboys and FemboyFinder API, falling back to the other
+    api_query = FEMBOY_DEFAULT_QUERY or "femboy"
+    if local_files:
+        if random.random() < 0.5:
+            if await _send_local_femboy(channel_id, message_id, local_files):
+                return
+            if await _send_api_femboy(channel_id, message_id, api_query):
+                return
+        else:
+            if await _send_api_femboy(channel_id, message_id, api_query):
+                return
+            if await _send_local_femboy(channel_id, message_id, local_files):
+                return
+    else:
+        if await _send_api_femboy(channel_id, message_id, api_query):
+            return
+
+    await reply_text(
+        channel_id,
+        message_id,
+        "Couldn't fetch an image from FemboyFinder or the local `femboys` folder (·•᷄∩•᷅ )",
+    )
+
+
 async def cmd_help(channel_id: str, message_id: str) -> None:
     description = "\n".join(
         [
@@ -579,6 +835,7 @@ async def cmd_help(channel_id: str, message_id: str) -> None:
             f"`{PREFIX} queue` — Show the current queue",
             f"`{PREFIX} remove <position>` — Remove a queued track",
             f"`{PREFIX} volume <0.0 - 1.0>` — Set playback volume",
+            f"`{PREFIX} seek <time>` — Seek to a timestamp (e.g. `1:30`, `90`, `+15`, `-10`)",
             f"`{PREFIX} nowplaying` — Show the current track & controls",
             f"`{PREFIX} pause` / `{PREFIX} resume` — Pause or resume playback",
             f"`{PREFIX} loop` — Toggle looping the current track",
@@ -587,6 +844,7 @@ async def cmd_help(channel_id: str, message_id: str) -> None:
             f"`{PREFIX} stop` — Stop playback and disconnect",
             f"`{PREFIX} pet` — purrr~ :3",
             f"`{PREFIX} cat` — Send a random cat GIF",
+            f"`{PREFIX} femboy [query]` — Send a random image from FemboyFinder or local `femboys/`",
         ]
     )
     await client.send_message(
@@ -722,6 +980,9 @@ async def on_message(message: dict[str, Any]) -> None:
             if cmd == "cat":
                 await cmd_cat(channel_id, message_id)
                 return
+            if cmd == "femboy":
+                await cmd_femboy(channel_id, message_id, args)
+                return
 
             if not server_id:
                 await reply_text(channel_id, message_id, "Music commands can only be used inside a server!")
@@ -735,6 +996,8 @@ async def on_message(message: dict[str, Any]) -> None:
                 await cmd_remove(channel_id, message_id, author_id, server_id, args)
             elif cmd == "volume":
                 await cmd_volume(channel_id, message_id, author_id, server_id, args)
+            elif cmd == "seek":
+                await cmd_seek(channel_id, message_id, author_id, server_id, args)
             elif cmd in ("nowplaying", "np"):
                 await cmd_nowplaying(channel_id, message_id, server_id)
             elif cmd == "pause":
