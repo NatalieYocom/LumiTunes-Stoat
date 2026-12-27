@@ -10,6 +10,7 @@ import asyncio
 import mimetypes
 import os
 import random
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -31,7 +32,16 @@ CAT_API_KEY = (os.getenv("CAT_API_KEY") or "").strip()
 FEMBOY_API_URL = (os.getenv("FEMBOY_API_URL") or "https://femboyfinder.firestreaker2.gq").rstrip("/")
 FEMBOY_DEFAULT_QUERY = (os.getenv("FEMBOY_DEFAULT_QUERY") or "femboy").strip()
 FEMBOYS_DIR_ENV = (os.getenv("FEMBOYS_DIR") or "").strip()
+LRCLIB_API_URL = (os.getenv("LRCLIB_API_URL") or "https://lrclib.net").rstrip("/")
+LRCLIB_HEADERS = {"User-Agent": "LumiTunes-Stoat (https://github.com/NatalieYocom/LumiTunes-Stoat)"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+LRC_LINE_RE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
+TITLE_NOISE_RE = re.compile(
+    r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|visualizer|lyric(?:s)?\s*video)"
+    r"|lyrics?|audio|video|hd|4k|hq|mv|remaster(?:ed)?(?:\s*\d{4})?)[\)\]]",
+    re.IGNORECASE,
+)
 
 CONTROL_REACTIONS = ["⏯️", "⏮️", "⏭️", "🔁", "⏹️"]
 
@@ -88,6 +98,201 @@ volumes: dict[str, float] = {}
 
 play_history: dict[str, list[Track]] = {}
 history_index: dict[str, int] = {}
+
+lyrics_enabled: dict[str, bool] = {}  # server_id -> toggled on/off
+lyrics_cache: dict[str, dict[str, Any]] = {}  # track.identifier -> parsed lyrics payload
+lyrics_fetching: set[str] = set()
+
+
+# -----------------------------------------
+# lyrics helpers (LRCLIB)
+# -----------------------------------------
+def _clean_track_text(text: str) -> str:
+    cleaned = TITLE_NOISE_RE.sub("", text or "")
+    return " ".join(cleaned.split()).strip()
+
+
+def _clean_artist(artist: str) -> str:
+    cleaned = re.sub(r"\s*-\s*Topic$", "", artist or "", flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*VEVO$", "", cleaned, flags=re.IGNORECASE)
+    return " ".join(cleaned.split()).strip()
+
+
+def _parse_lrc(raw_lrc: str) -> list[tuple[int, str]]:
+    entries: list[tuple[int, str]] = []
+    for line in (raw_lrc or "").splitlines():
+        timestamps = list(LRC_LINE_RE.finditer(line))
+        if not timestamps:
+            continue
+        lyric_text = line[timestamps[-1].end() :].strip()
+        if not lyric_text:
+            continue
+        for match in timestamps:
+            minutes = int(match.group(1))
+            seconds = float(match.group(2))
+            entries.append((int((minutes * 60 + seconds) * 1000), lyric_text))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _extract_lyrics_payload(data: dict[str, Any]) -> dict[str, Any]:
+    synced_raw = data.get("syncedLyrics") or ""
+    plain_raw = (data.get("plainLyrics") or "").strip() or None
+    return {
+        "synced": _parse_lrc(synced_raw) if isinstance(synced_raw, str) else [],
+        "plain": plain_raw if isinstance(plain_raw, str) else None,
+        "instrumental": bool(data.get("instrumental")),
+    }
+
+
+def _pick_best_lrclib_result(items: list[dict[str, Any]], duration_s: int) -> dict[str, Any] | None:
+    usable = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and (item.get("syncedLyrics") or item.get("plainLyrics") or item.get("instrumental"))
+    ]
+    if not usable:
+        return None
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, float]:
+        has_synced = 0 if item.get("syncedLyrics") else 1
+        item_dur = item.get("duration")
+        if duration_s > 0 and isinstance(item_dur, (int, float)):
+            diff = abs(float(item_dur) - duration_s)
+        else:
+            diff = 0.0
+        return (has_synced, diff)
+
+    return min(usable, key=_sort_key)
+
+
+async def fetch_lyrics(track: Track) -> dict[str, Any]:
+    cached = lyrics_cache.get(track.identifier)
+    if cached is not None:
+        return cached
+
+    clean_title = _clean_track_text(track.title)
+    clean_artist = _clean_artist(track.author)
+    duration_s = int(track.length_ms / 1000) if track.length_ms > 0 else 0
+
+    candidates: list[tuple[str, str]] = []
+    if " - " in clean_title:
+        part_artist, part_title = clean_title.split(" - ", 1)
+        part_artist = _clean_artist(part_artist)
+        part_title = part_title.strip()
+        if part_title and part_artist:
+            candidates.append((part_title, part_artist))
+    if clean_title and clean_artist and (clean_title, clean_artist) not in candidates:
+        candidates.append((clean_title, clean_artist))
+
+    search_queries: list[str] = []
+    for t_name, a_name in candidates:
+        q = f"{t_name} {a_name}".strip()
+        if q and q not in search_queries:
+            search_queries.append(q)
+    if clean_title and clean_title not in search_queries:
+        search_queries.append(clean_title)
+
+    empty_payload: dict[str, Any] = {"synced": [], "plain": None, "instrumental": False}
+    timeout = aiohttp.ClientTimeout(total=8)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=LRCLIB_HEADERS) as session:
+            for t_name, a_name in candidates:
+                params: dict[str, str] = {"track_name": t_name, "artist_name": a_name}
+                if duration_s > 0:
+                    params["duration"] = str(duration_s)
+                async with session.get(f"{LRCLIB_API_URL}/api/get", params=params) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if isinstance(data, dict) and (
+                            data.get("syncedLyrics") or data.get("plainLyrics") or data.get("instrumental")
+                        ):
+                            payload = _extract_lyrics_payload(data)
+                            lyrics_cache[track.identifier] = payload
+                            return payload
+
+            for query in search_queries:
+                async with session.get(f"{LRCLIB_API_URL}/api/search", params={"q": query}) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.json()
+                    if isinstance(data, list):
+                        best = _pick_best_lrclib_result(data, duration_s)
+                        if best:
+                            payload = _extract_lyrics_payload(best)
+                            lyrics_cache[track.identifier] = payload
+                            return payload
+    except Exception as exc:
+        print(f"[WARN] Lyrics lookup failed for '{track.title}': {exc}")
+        return empty_payload
+
+    lyrics_cache[track.identifier] = empty_payload
+    return empty_payload
+
+
+def _ensure_lyrics_background(player: StoatVoicePlayer, track: Track) -> None:
+    if track.identifier in lyrics_cache or track.identifier in lyrics_fetching:
+        return
+    lyrics_fetching.add(track.identifier)
+
+    async def _task() -> None:
+        try:
+            await fetch_lyrics(track)
+            if (
+                player.connected
+                and player.current
+                and player.current.identifier == track.identifier
+                and lyrics_enabled.get(player.server_id)
+            ):
+                await _update_controller(player)
+        finally:
+            lyrics_fetching.discard(track.identifier)
+
+    asyncio.create_task(_task())
+
+
+def format_lyrics_block(track: Track, position_ms: int) -> str:
+    entry = lyrics_cache.get(track.identifier)
+    if entry is None:
+        return "_Loading lyrics..._"
+
+    synced: list[tuple[int, str]] = entry.get("synced") or []
+    plain: str | None = entry.get("plain")
+    instrumental: bool = bool(entry.get("instrumental"))
+
+    if instrumental and not synced and not plain:
+        return "_Instrumental track — no lyrics._"
+
+    if synced:
+        idx = -1
+        for i, (ts_ms, _text) in enumerate(synced):
+            if ts_ms <= position_ms:
+                idx = i
+            else:
+                break
+
+        lines: list[str] = []
+        if idx < 0:
+            lines.append("_♪ ..._")
+            for _ts, text in synced[:2]:
+                lines.append(f"_{text}_")
+        else:
+            if idx > 0:
+                lines.append(f"_{synced[idx - 1][1]}_")
+            lines.append(f"**{synced[idx][1]}**")
+            if idx + 1 < len(synced):
+                lines.append(f"_{synced[idx + 1][1]}_")
+        return "\n".join(lines)
+
+    if plain:
+        snippet_lines = [ln.strip() for ln in plain.splitlines() if ln.strip()][:8]
+        snippet = "\n".join(snippet_lines)
+        if len(snippet) > 500:
+            snippet = snippet[:497].rstrip() + "..."
+        return f"_Unsynced lyrics:_\n{snippet}"
+
+    return "_No lyrics found for this track._"
 
 
 # -----------------------------------------
@@ -196,20 +401,22 @@ def build_embed(player: StoatVoicePlayer) -> dict[str, Any] | None:
     vol = volumes.get(player.server_id, player.volume)
     state_icon = "⏸️ Paused" if player.paused else "▶️ Playing"
     loop_label = "🔁 On" if player.loop else "➡️ Off"
+    show_lyrics = lyrics_enabled.get(player.server_id, False)
+    lyrics_label = "🎤 On" if show_lyrics else "Off"
 
-    description = "\n".join(
-        [
-            f"**{track.title}**",
-            "",
-            f"`{progress_bar(pos, dur)}`  {fmt_seconds(pos)} / {fmt_seconds(dur)}",
-            "",
-            f"**Artist:** {track.author or 'Unknown'}",
-            f"**Duration:** {fmt_seconds(dur)} · **Status:** {state_icon}",
-            f"**Loop:** {loop_label} · **Volume:** {vol:.2f}",
-            "",
-            "_LumiTunes · powered by LiveKit 🌸_",
-        ]
-    )
+    lines = [
+        f"**{track.title}**",
+        "",
+        f"`{progress_bar(pos, dur)}`  {fmt_seconds(pos)} / {fmt_seconds(dur)}",
+        "",
+        f"**Artist:** {track.author or 'Unknown'}",
+        f"**Duration:** {fmt_seconds(dur)} · **Status:** {state_icon}",
+        f"**Loop:** {loop_label} · **Volume:** {vol:.2f} · **Lyrics:** {lyrics_label}",
+    ]
+    if show_lyrics:
+        lines.extend(["", "**Lyrics:**", format_lyrics_block(track, player.position_ms)])
+    lines.extend(["", "_LumiTunes · powered by LiveKit 🌸_"])
+    description = "\n".join(lines)
 
     embed: dict[str, Any] = {
         "title": "🎵 LumiTunes",
@@ -331,7 +538,7 @@ async def start_controller_loop(player: StoatVoicePlayer) -> None:
     async def _loop() -> None:
         while player.connected and player.current:
             await _update_controller(player)
-            await asyncio.sleep(5)
+            await asyncio.sleep(2 if lyrics_enabled.get(sid) else 5)
 
     controller_tasks[sid] = asyncio.create_task(_loop())
 
@@ -353,6 +560,8 @@ async def on_track_start(player: StoatVoicePlayer, track: Track) -> None:
             history.append(track)
         history_index[sid] = len(history) - 1
 
+    if lyrics_enabled.get(sid):
+        _ensure_lyrics_background(player, track)
     await send_now_playing_announcement(player, track)
     await start_controller_loop(player)
 
@@ -668,6 +877,41 @@ async def cmd_nowplaying(channel_id: str, message_id: str, server_id: str) -> No
         invoke_channels[server_id] = channel_id
 
 
+async def cmd_lyrics(channel_id: str, message_id: str, server_id: str, args: str) -> None:
+    arg = args.strip().lower()
+    if arg in ("on", "enable", "true"):
+        new_state = True
+    elif arg in ("off", "disable", "false"):
+        new_state = False
+    elif not arg:
+        new_state = not lyrics_enabled.get(server_id, False)
+    else:
+        await reply_text(channel_id, message_id, f"Usage: `{PREFIX} lyrics [on|off]`")
+        return
+
+    lyrics_enabled[server_id] = new_state
+    player = players.get(server_id)
+    if player and player.current:
+        if new_state:
+            data = await fetch_lyrics(player.current)
+            await _update_controller(player)
+            has_any = bool(data.get("synced") or data.get("plain") or data.get("instrumental"))
+            if has_any:
+                await reply_text(channel_id, message_id, "🎤 Lyrics: **Enabled**.")
+            else:
+                await reply_text(
+                    channel_id,
+                    message_id,
+                    "🎤 Lyrics: **Enabled** (no lyrics found for the current track).",
+                )
+        else:
+            await _update_controller(player)
+            await reply_text(channel_id, message_id, "🎤 Lyrics: **Disabled**.")
+    else:
+        status = "**Enabled** (will show when a song plays)." if new_state else "**Disabled**."
+        await reply_text(channel_id, message_id, f"🎤 Lyrics: {status}")
+
+
 async def cmd_pet(channel_id: str, message_id: str, user_id: str, server_id: str) -> None:
     player = players.get(server_id)
     if PURR_SOUND_PATH and Path(PURR_SOUND_PATH).is_file() and player and player.connected:
@@ -847,6 +1091,7 @@ async def cmd_help(channel_id: str, message_id: str) -> None:
             f"`{PREFIX} nowplaying` — Show the current track & controls",
             f"`{PREFIX} pause` / `{PREFIX} resume` — Pause or resume playback",
             f"`{PREFIX} loop` — Toggle looping the current track",
+            f"`{PREFIX} lyrics [on|off]` — Toggle live lyrics on the player",
             f"`{PREFIX} skip` — Skip the current track",
             f"`{PREFIX} back` — Go back to the previous song",
             f"`{PREFIX} stop` — Stop playback and disconnect",
@@ -1008,6 +1253,8 @@ async def on_message(message: dict[str, Any]) -> None:
                 await cmd_seek(channel_id, message_id, author_id, server_id, args)
             elif cmd in ("nowplaying", "np"):
                 await cmd_nowplaying(channel_id, message_id, server_id)
+            elif cmd == "lyrics":
+                await cmd_lyrics(channel_id, message_id, server_id, args)
             elif cmd == "pause":
                 player = players.get(server_id)
                 if not player or not player.current:
