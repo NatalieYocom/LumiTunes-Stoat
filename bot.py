@@ -48,6 +48,14 @@ REPLY_LINES = [
     ":3",
 ]
 
+LOVE_REPLY_LINES = [
+    "i love you too! :3",
+    "awww i love you toooo~ purrrr",
+    "mrrp! i love you too <3",
+    "meeeow~ love you too! 🌸",
+    "love you too!! :D",
+]
+
 
 # -----------------------------------------
 # random status loader :3
@@ -1072,7 +1080,10 @@ async def on_message(message: dict[str, Any]) -> None:
             except StoatHTTPError:
                 continue
             if isinstance(replied_msg, dict) and replied_msg.get("author") == client.user_id:
-                await reply_text(channel_id, message_id, random.choice(REPLY_LINES))
+                if isinstance(content, str) and "i love you" in content.lower():
+                    await reply_text(channel_id, message_id, random.choice(LOVE_REPLY_LINES))
+                else:
+                    await reply_text(channel_id, message_id, random.choice(REPLY_LINES))
                 break
 
 
