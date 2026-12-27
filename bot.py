@@ -1071,6 +1071,11 @@ async def on_message(message: dict[str, Any]) -> None:
                 )
             return
 
+    # Respond when someone says "I love you LumiTunes" anywhere in a message
+    if isinstance(content, str) and "i love you lumitunes" in content.lower():
+        await reply_text(channel_id, message_id, random.choice(LOVE_REPLY_LINES))
+        return
+
     # Random cat sound when someone replies to a message sent by LumiTunes
     replies = message.get("replies") or []
     if replies and client.user_id:
