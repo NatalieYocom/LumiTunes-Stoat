@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import math
 import os
 import sys
 import time
@@ -23,7 +24,8 @@ CHANNELS = 2
 SAMPLE_WIDTH = 2  # int16 (s16le)
 FRAME_MS = 20
 SAMPLES_PER_CHANNEL = int(SAMPLE_RATE * FRAME_MS / 1000)  # 960
-FRAME_BYTES = SAMPLES_PER_CHANNEL * CHANNELS * SAMPLE_WIDTH  # 3840
+SAMPLE_FRAME_BYTES = CHANNELS * SAMPLE_WIDTH  # 4
+FRAME_BYTES = SAMPLES_PER_CHANNEL * SAMPLE_FRAME_BYTES  # 3840
 
 try:
     import numpy as _np
@@ -90,6 +92,71 @@ def _scale_and_mix_pcm(
     if sys.byteorder != "little":
         base_arr.byteswap()
     return base_arr.tobytes()
+
+
+def _resample_stereo_pcm(
+    buf: bytearray,
+    pos: float,
+    rate: float,
+    out_frames: int = SAMPLES_PER_CHANNEL,
+) -> tuple[bytes, float, int]:
+    """
+    Linearly resample interleaved stereo s16le PCM from `buf` starting at fractional
+    stereo-frame offset `pos` with step `rate`.
+    Changes both speed and pitch simultaneously.
+    Returns (out_pcm_bytes, new_pos, consumed_input_frames).
+    """
+    available = len(buf) // SAMPLE_FRAME_BYTES
+    if available <= 0:
+        return b"\x00" * (out_frames * SAMPLE_FRAME_BYTES), 0.0, 0
+
+    rate = max(0.25, min(3.0, rate))
+    max_idx = available - 1
+
+    if _np is not None:
+        samples = _np.frombuffer(buf, dtype=_np.int16, count=available * CHANNELS).reshape(-1, CHANNELS).astype(_np.float32)
+        positions = pos + _np.arange(out_frames, dtype=_np.float32) * rate
+        valid_mask = positions <= max_idx
+        clamped = _np.clip(positions, 0.0, float(max_idx))
+        i0 = _np.floor(clamped).astype(_np.int32)
+        frac = (clamped - i0)[:, None]
+        i1 = _np.minimum(i0 + 1, max_idx)
+        out = samples[i0] * (1.0 - frac) + samples[i1] * frac
+        if not _np.all(valid_mask):
+            out[~valid_mask] = 0.0
+        out_bytes = _np.clip(out, -32768, 32767).astype(_np.int16).tobytes()
+    else:
+        src = array.array("h")
+        src.frombytes(buf[: available * SAMPLE_FRAME_BYTES])
+        if sys.byteorder != "little":
+            src.byteswap()
+        out_arr = array.array("h", [0] * (out_frames * CHANNELS))
+        for k in range(out_frames):
+            p = pos + k * rate
+            if p > max_idx:
+                break
+            i0 = int(math.floor(p))
+            frac = p - i0
+            i1 = i0 + 1 if i0 < max_idx else max_idx
+            inv = 1.0 - frac
+            base0 = i0 * CHANNELS
+            base1 = i1 * CHANNELS
+            out_base = k * CHANNELS
+            for c in range(CHANNELS):
+                val = src[base0 + c] * inv + src[base1 + c] * frac
+                if val > 32767:
+                    val = 32767
+                elif val < -32768:
+                    val = -32768
+                out_arr[out_base + c] = int(val)
+        if sys.byteorder != "little":
+            out_arr.byteswap()
+        out_bytes = out_arr.tobytes()
+
+    next_pos = pos + out_frames * rate
+    consume = min(int(math.floor(next_pos)), available)
+    new_pos = max(0.0, next_pos - consume)
+    return out_bytes, new_pos, consume
 
 
 def _extract_yt_info(query: str, *, flat_playlist: bool = True) -> dict | None:
@@ -215,6 +282,7 @@ class StoatVoicePlayer:
         self.queue: list[Track] = []
         self.current: Track | None = None
         self.loop: bool = False
+        self.troll: bool = False
         self.paused: bool = False
         self.volume: float = max(0.0, min(1.0, volume))
         self.connected: bool = False
@@ -223,6 +291,11 @@ class StoatVoicePlayer:
         self._ffmpeg_proc: asyncio.subprocess.Process | None = None
         self._sfx_proc: asyncio.subprocess.Process | None = None
         self._sfx_lock = asyncio.Lock()
+
+        self._troll_buf: bytearray = bytearray()
+        self._troll_pos: float = 0.0
+        self._troll_phase: float = 0.0
+        self._troll_eof: bool = False
 
         self._started_at: float = 0.0
         self._seek_offset_s: float = 0.0
@@ -327,6 +400,73 @@ class StoatVoicePlayer:
 
     async def set_volume(self, level: float) -> None:
         self.volume = max(0.0, min(1.0, level))
+
+    def _reset_troll_buffer(self) -> None:
+        self._troll_buf.clear()
+        self._troll_pos = 0.0
+        self._troll_eof = False
+
+    def _next_troll_rate(self) -> float:
+        # Two incommensurate waves so speed & pitch wobble unpredictably between ~0.55x and ~1.75x
+        rate = 1.15 + 0.42 * math.sin(self._troll_phase) + 0.18 * math.sin(self._troll_phase * 2.3 + 0.7)
+        # Wrap at 20*pi so both sin(phase) and sin(2.3*phase) wrap seamlessly
+        self._troll_phase = (self._troll_phase + (FRAME_MS / 1000.0) * 1.1) % (2.0 * math.pi * 10.0)
+        return max(0.50, min(1.85, rate))
+
+    async def set_troll(self, enabled: bool) -> None:
+        self.troll = bool(enabled)
+        if not self.troll:
+            self._reset_troll_buffer()
+        else:
+            self._troll_eof = False
+
+    async def _read_music_frame(self) -> tuple[bytes | None, bool]:
+        """Read one 20ms music frame from FFmpeg, warping speed/pitch when troll mode is on."""
+        proc = self._ffmpeg_proc
+        if not proc or not proc.stdout:
+            return None, True
+
+        if not self.troll:
+            if self._troll_buf:
+                self._reset_troll_buffer()
+            try:
+                raw = await proc.stdout.readexactly(FRAME_BYTES)
+                return raw, False
+            except asyncio.IncompleteReadError as exc:
+                if exc.partial:
+                    return exc.partial.ljust(FRAME_BYTES, b"\x00"), True
+                return None, True
+
+        rate = self._next_troll_rate()
+        needed_frames = int(math.floor(self._troll_pos + SAMPLES_PER_CHANNEL * rate)) + 2
+        while (len(self._troll_buf) // SAMPLE_FRAME_BYTES) < needed_frames and not self._troll_eof:
+            try:
+                chunk = await proc.stdout.readexactly(FRAME_BYTES)
+                self._troll_buf.extend(chunk)
+            except asyncio.IncompleteReadError as exc:
+                if exc.partial:
+                    aligned = (len(exc.partial) // SAMPLE_FRAME_BYTES) * SAMPLE_FRAME_BYTES
+                    if aligned:
+                        self._troll_buf.extend(exc.partial[:aligned])
+                self._troll_eof = True
+                break
+
+        available = len(self._troll_buf) // SAMPLE_FRAME_BYTES
+        if available <= 0:
+            self._reset_troll_buffer()
+            return None, True
+
+        out_bytes, new_pos, consume = _resample_stereo_pcm(
+            self._troll_buf,
+            self._troll_pos,
+            rate,
+            SAMPLES_PER_CHANNEL,
+        )
+        if consume > 0:
+            del self._troll_buf[: consume * SAMPLE_FRAME_BYTES]
+        self._troll_pos = new_pos
+        finished = self._troll_eof and (len(self._troll_buf) // SAMPLE_FRAME_BYTES) <= 0
+        return out_bytes, finished
 
     async def skip(self) -> Track | None:
         """Skip the current track and immediately start the next queued track if any."""
@@ -448,6 +588,7 @@ class StoatVoicePlayer:
             self._started_at = now
             self._paused_accum = 0.0
             self._paused_at = now if self.paused else None
+            self._reset_troll_buffer()
 
             source = self.audio_source
             if not source or not self._ffmpeg_proc.stdout:
@@ -470,20 +611,8 @@ class StoatVoicePlayer:
                         await asyncio.sleep(0.05)
                     continue
 
-                try:
-                    raw = await self._ffmpeg_proc.stdout.readexactly(FRAME_BYTES)
-                except asyncio.IncompleteReadError as exc:
-                    if exc.partial:
-                        raw = exc.partial.ljust(FRAME_BYTES, b"\x00")
-                        sfx = await self._read_sfx_frame()
-                        mixed = _scale_and_mix_pcm(raw, self.volume, sfx, 1.0)
-                        frame = rtc.AudioFrame(
-                            data=mixed,
-                            sample_rate=SAMPLE_RATE,
-                            num_channels=CHANNELS,
-                            samples_per_channel=SAMPLES_PER_CHANNEL,
-                        )
-                        await source.capture_frame(frame)
+                raw, reached_eof = await self._read_music_frame()
+                if raw is None:
                     finished_naturally = True
                     break
 
@@ -496,6 +625,9 @@ class StoatVoicePlayer:
                     samples_per_channel=SAMPLES_PER_CHANNEL,
                 )
                 await source.capture_frame(frame)
+                if reached_eof:
+                    finished_naturally = True
+                    break
 
         except asyncio.CancelledError:
             raise

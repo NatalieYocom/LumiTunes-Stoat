@@ -12,6 +12,7 @@ A simple Stoat music bot for playing music in voice channels via LiveKit (`yt-dl
   - `!l pause` / `!l resume` — pause or resume playback
   - `!l loop` — toggle looping the current track
   - `!l lyrics [on|off]` — toggle live lyrics on the player embed (via LRCLIB)
+  - `!l troll [on|off]` — toggle chaotic speed & pitch wobble
   - `!l skip` / `!l back` / `!l stop` — skip, go back, or disconnect
 - Reaction controls on the player embed (`⏯️`, `⏮️`, `⏭️`, `🔁`, `⏹️`)
 - `!l pet` (`!l meow`) — purr! Plays `PURR_SOUND_PATH` over the active stream if configured

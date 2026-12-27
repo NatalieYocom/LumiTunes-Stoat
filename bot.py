@@ -23,10 +23,22 @@ from stoat_client import StoatClient, StoatHTTPError
 
 load_dotenv()
 
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        print(f"[WARN] Invalid integer for {name}={raw!r}, using default {default}s")
+        return default
+
+
 TOKEN = os.getenv("STOAT_TOKEN")
 PREFIX = "!l"
 ROOT_DIR = Path(__file__).resolve().parent
 STATUS_FILE = ROOT_DIR / "status-lines.txt"
+STATUS_UPDATE_INTERVAL = _env_int("STATUS_UPDATE_INTERVAL", 60, minimum=5)
 PURR_SOUND_PATH = (os.getenv("PURR_SOUND_PATH") or "").strip()
 CAT_API_KEY = (os.getenv("CAT_API_KEY") or "").strip()
 FEMBOY_API_URL = (os.getenv("FEMBOY_API_URL") or "https://femboyfinder.firestreaker2.gq").rstrip("/")
@@ -403,6 +415,7 @@ def build_embed(player: StoatVoicePlayer) -> dict[str, Any] | None:
     loop_label = "🔁 On" if player.loop else "➡️ Off"
     show_lyrics = lyrics_enabled.get(player.server_id, False)
     lyrics_label = "🎤 On" if show_lyrics else "Off"
+    troll_suffix = " · **Troll:** 🤡 On" if player.troll else ""
 
     lines = [
         f"**{track.title}**",
@@ -411,7 +424,7 @@ def build_embed(player: StoatVoicePlayer) -> dict[str, Any] | None:
         "",
         f"**Artist:** {track.author or 'Unknown'}",
         f"**Duration:** {fmt_seconds(dur)} · **Status:** {state_icon}",
-        f"**Loop:** {loop_label} · **Volume:** {vol:.2f} · **Lyrics:** {lyrics_label}",
+        f"**Loop:** {loop_label} · **Volume:** {vol:.2f} · **Lyrics:** {lyrics_label}{troll_suffix}",
     ]
     if show_lyrics:
         lines.extend(["", "**Lyrics:**", format_lyrics_block(track, player.position_ms)])
@@ -475,7 +488,7 @@ async def cleanup_server(server_id: str) -> None:
 
 
 # -----------------------------------------
-# 20s status rotation loop :D
+# status rotation loop :D
 # -----------------------------------------
 async def rotate_status_loop() -> None:
     global last_status
@@ -489,7 +502,7 @@ async def rotate_status_loop() -> None:
             await client.edit_status(text=chosen, presence="Online")
         except Exception as exc:
             print(f"[WARN] Status update failed: {exc}")
-        await asyncio.sleep(20)
+        await asyncio.sleep(STATUS_UPDATE_INTERVAL)
 
 
 # -----------------------------------------
@@ -690,6 +703,34 @@ async def action_toggle_loop(player: StoatVoicePlayer) -> str:
     player.loop = not player.loop
     await _update_controller(player)
     return f"🔁 Loop: **{'Enabled' if player.loop else 'Disabled'}**"
+
+
+async def cmd_troll(channel_id: str, message_id: str, user_id: str, server_id: str, args: str) -> None:
+    player = players.get(server_id)
+    if not player or not player.connected:
+        await reply_text(channel_id, message_id, "No active player.")
+        return
+    if not check_same_vc(user_id, channel_id, player):
+        await reply_text(channel_id, message_id, "Join my voice channel first.")
+        return
+
+    arg = args.strip().lower()
+    if arg in ("on", "enable", "true"):
+        new_state = True
+    elif arg in ("off", "disable", "false"):
+        new_state = False
+    elif not arg:
+        new_state = not player.troll
+    else:
+        await reply_text(channel_id, message_id, f"Usage: `{PREFIX} troll [on|off]`")
+        return
+
+    await player.set_troll(new_state)
+    await _update_controller(player)
+    if new_state:
+        await reply_text(channel_id, message_id, "🤡 Troll mode: **Enabled** (speed & pitch wobble on!)")
+    else:
+        await reply_text(channel_id, message_id, "🤡 Troll mode: **Disabled** (back to normal!)")
 
 
 async def action_stop(player: StoatVoicePlayer) -> str:
@@ -1092,6 +1133,7 @@ async def cmd_help(channel_id: str, message_id: str) -> None:
             f"`{PREFIX} pause` / `{PREFIX} resume` — Pause or resume playback",
             f"`{PREFIX} loop` — Toggle looping the current track",
             f"`{PREFIX} lyrics [on|off]` — Toggle live lyrics on the player",
+            f"`{PREFIX} troll [on|off]` — Toggle chaotic speed & pitch wobble",
             f"`{PREFIX} skip` — Skip the current track",
             f"`{PREFIX} back` — Go back to the previous song",
             f"`{PREFIX} stop` — Stop playback and disconnect",
@@ -1255,6 +1297,8 @@ async def on_message(message: dict[str, Any]) -> None:
                 await cmd_nowplaying(channel_id, message_id, server_id)
             elif cmd == "lyrics":
                 await cmd_lyrics(channel_id, message_id, server_id, args)
+            elif cmd == "troll":
+                await cmd_troll(channel_id, message_id, author_id, server_id, args)
             elif cmd == "pause":
                 player = players.get(server_id)
                 if not player or not player.current:
